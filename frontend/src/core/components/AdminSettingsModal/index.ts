@@ -1,1 +1,0 @@
-export { AdminSettingsModal } from './AdminSettingsModal';
