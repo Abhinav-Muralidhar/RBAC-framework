@@ -5,6 +5,8 @@
 exports.up = async function (knex) {
     await knex.schema.createTable('users', (table) => {
         table.bigIncrements('id').primary();
+        table.bigInteger('role_id').notNullable();
+        table.index('role_id');
         table.string('username').notNullable();
         table.text('password').notNullable();
         table

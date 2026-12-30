@@ -23,9 +23,16 @@ exports.up = async function (knex) {
             ['parent_role_id', 'parent_role_id', 'id']
         );
 
-    })
+    });
+
+    await knex.schema.alterTable('users', (table) => {
+        table.foreign('role_id').references('id').inTable('roles').onDelete('RESTRICT');
+    });
 }
 
 exports.down = async function (knex) {
+    await knex.schema.alterTable('users', (table) => {
+        table.dropForeign('role_id');
+    });
     await knex.schema.dropTableIfExists('roles');
 };
