@@ -1,140 +1,134 @@
 # Groups and record sharing
 
-**Recommendation for this framework:** Give each module one sharing policy with three independent switches. Start with all three off. Enable only the paths a module needs. An authorized owner can still invite someone to read a single record in every configuration.
+[Quick guide](./owner-based-sharing-summary.md) · [Schema](#5-the-five-sharing-tables) · [Request execution](#7-how-the-backend-decides) · [Revocation](#8-what-changes-after-access-is-granted)
 
-The study project keeps the [existing 12 tables](./backend/new_migrations/) unchanged and adds **five tables**, bringing the framework to **17 tables**. There is no new permission action. This is a design proposal, not a description of deployed behavior.
+## 1. Start with a decision
 
-## Start with a real decision
+Neha works in Finance. She can open the Leads page. When she searches for a customer, should she see every lead, just the ones her team reviews, or one lead a salesperson sent her?
 
-Rahul owns Lead 105 for Mumbai Sales. Three people need to see it for three different reasons.
+Two different decisions are involved.
 
-| Reader | Business reason | How much should they see? |
+1. **Capability.** Is Neha allowed to read the Leads module at all? Her role and profiles answer this.
+2. **Record scope.** Which leads is she allowed to read? Ownership, hierarchy, group rules and invitations answer this.
+
+If the first check fails, deny the request. If it passes but no records qualify, return an empty list. If Neha requests one particular lead by ID, apply the same scope to that lead.
+
+**Recommended design for this project:** Give each participating module one configuration with three independent switches. Keep single-record invitations available in every configuration. All sharing paths expand read visibility only.
+
+### What exists and what is proposed
+
+| Status | What it covers |
+|---|---|
+| Migrations 01–11 | Users, roles, profiles, their permissions, modules, settings, sessions, audit logs and OTP tokens. Each user references one role. |
+| Migrations 12–16 | Group, membership, rule and grant storage. The backend decisions and workflows below are proposed implementation guidance. |
+| Supplied by the business application | A trustworthy way to identify the module, record, current owner and, where relevant, its responsible team. Leads are an example business table. |
+
+**11 core tables + 5 group and sharing tables = 16 framework tables.** The design assumes one organization and one application per deployment.
+
+## 2. Understand the pieces
+
+### Users, roles and profiles
+
+A **user** is the person or service making a request. A **role** is one position in a hierarchy. A **profile** is a reusable collection of permissions. A **permission** identifies an action on a module, such as reading leads or exporting reports.
+
+| User | One role | Profiles attached to that role | Groups |
+|---|---|---|---|
+| Rahul | Sales Executive | Employee, Sales | Mumbai Sales, Delhi Sales |
+| Amit | Sales Executive | Employee, Sales | Mumbai Sales |
+| Sneha | Sales Manager | Employee, Sales, Reporting | Mumbai Sales |
+| Neha | Accountant | Employee, Finance, Reporting | Finance |
+
+Rahul and Amit can perform the same actions but work on different records. Sneha and Neha can reuse the Reporting profile without sharing a role. Giving the Sales Manager role another profile affects **every** Sales Manager. Changing Reporting affects every role using it.
+
+The existing schema connects these facts as follows.
+
+```text
+users.role_id → roles.id
+                  └─ role_profiles → profiles
+                                        └─ profile_permissions → permissions → modules
+```
+
+The [users migration](./backend/new_migrations/01_users.js) requires a role ID. The [roles migration](./backend/new_migrations/02_roles.js) adds the foreign key after both tables exist and blocks deletion of assigned roles. The database enforces one existing role per user. The backend still needs to check that the role is active.
+
+The [role_profiles table](./backend/new_migrations/04_role_profiles.js) lets one role use many profiles. The [permissions table](./backend/new_migrations/06_permissions.js) supports create, read, update, delete and export. No additional action is required for sharing.
+
+### How profiles combine
+
+Consider an active role with two active profiles. Evaluate their entries for the **same module and action**. Ignore inactive profiles. An inactive user, role, module or requested permission fails the check.
+
+| Profile A | Profile B | Result for reading Leads |
 |---|---|---|
-| Sneha, Sales Manager | Supervises the Sales Executive role | Leads owned by people in subordinate roles |
-| Neha, Finance | Handles billing for Mumbai | Leads assigned to Mumbai Sales |
-| Priya, covering Rahul's leave | Takes over his workload temporarily | Rahul's portfolio until coverage ends |
+| Allow | No entry | Allow |
+| Allow | Allow | Allow |
+| Allow | Deny | Deny |
+| No entry | No entry | Deny |
 
-Rahul also wants a legal reviewer to see **only Lead 105**. Everyone in this example already has permission to read leads.
+The [profile permissions migration](./backend/new_migrations/07_profile_permissions.js) defaults an inserted row to deny. A missing row has no opinion. Inserting a deny for every unchecked box could unintentionally cancel another profile's allow. A senior role gets its own assigned profiles. The hierarchy does not copy a subordinate's permissions.
 
-With one exclusive mode, the administrator must pick hierarchy, team sharing or portfolio coverage. They could invite everyone to individual records, but someone would have to repeat that work for each new lead. With independent switches, the first three relationships apply automatically. The legal reviewer gets a single invitation.
+### Groups and membership
 
-**One policy per module answers “which mechanisms can operate here?” Each grant answers “whose records can this person or group see?”** A module can have one policy and many grants.
+A **group** is a named set of people. It can represent a department, region or temporary project. A person can join several groups even though they hold only one role. The department text field cannot express these relationships.
 
-## Reading guide
+Suppose Product Launch needs every Sales Executive, plus Sneha and Neha. An administrator makes three assignments.
 
-1. [Compare the two designs](#1-compare-the-two-designs)
-2. [Configure a module](#2-configure-a-module)
-3. [Understand ownership and groups](#3-understand-ownership-and-groups)
-4. [Follow each access path](#4-follow-each-access-path)
-5. [See who can read each lead](#5-see-who-can-read-each-lead)
-6. [Plan the five new tables](#6-plan-the-five-new-tables)
-7. [Enforce access in the backend](#7-enforce-access-in-the-backend)
-8. [Explain and revoke access](#8-explain-and-revoke-access)
-9. [Check the design before implementation](#9-check-the-design-before-implementation)
-10. [Compare the proposal with the original requirements](#10-compare-the-proposal-with-the-original-requirements)
-
-## 1. Compare the two designs
-
-| Decision | One exclusive mode | Independent switches |
+| Stored in | Group | Included through |
 |---|---|---|
-| What does an administrator select? | At most one broad mechanism | Any combination, including none |
-| Can a manager and Finance both get automatic access for different reasons? | Only if one mechanism can express both relationships | Yes |
-| Can the owner invite a reader to one record? | Yes | Yes |
-| How easy is it to explain access? | Fewer paths to inspect | Must explain all matching paths |
-| What happens when a grant is removed? | Another path such as ownership or a record invitation may remain | Any other qualifying path may remain |
-| Framework table count | 17 | 17 |
+| `group_roles` | Product Launch | Sales Executive |
+| `user_groups` | Product Launch | Sneha |
+| `user_groups` | Product Launch | Neha |
 
-Choose **exclusive mode** if company policy explicitly prohibits combining broad mechanisms. A single mode column makes that prohibition straightforward to enforce.
+The group includes Rahul, Amit, Sneha and Neha. A newly hired Sales Executive joins automatically. Adding Neha directly leaves her role as Accountant. The link works in one direction only.
 
-Choose **independent switches** for a reusable framework where different teams need overlapping access. An administrator can still turn on just one switch. That reproduces a single-mode configuration, but it does **not enforce exclusivity**. If exclusivity is a hard requirement, retain the earlier design.
+**Effective groups = direct memberships ∪ groups linked to the user's exact role.** Use active groups and an active role. Deduplicate overlaps. A manager does not join a group merely because the linked role is below them. A group can include several roles by having several links.
 
-A real-world comparison is [Microsoft Dataverse's record access model](https://learn.microsoft.com/en-us/power-platform/admin/how-record-access-determined). It checks privileges and then considers ownership, role access, sharing and hierarchy. It also explains why a user has access. Our proposed sharing rules are narrower because they only expand read visibility.
+If Rahul gets promoted, he stops qualifying through Sales Executive. He retains his direct memberships. Removing a direct membership has no effect on access if another valid membership path remains.
 
-## 2. Configure a module
+### Ownership, creation and team assignment
 
-Each participating module gets one row in `sharing_rules`. The administrator controls three switches.
+An administrator imports a lead. Rahul handles it for Mumbai Sales. Three facts answer three different questions.
 
-| Switch | When enabled | What enabling it does by itself |
+| Fact | Example | What it controls |
 |---|---|---|
-| `user_sharing_enabled` | Allows one user's portfolio to be shared with another user | No extra readers until a matching grant exists |
-| `role_hierarchy_enabled` | Allows superior roles to read records owned by subordinate roles | Can immediately expose existing records through the role tree |
-| `group_sharing_enabled` | Allows a source team's records to be shared with a recipient group | No extra readers until a matching grant exists |
+| `created_by` | Import administrator | Historical attribution only |
+| `owner_id` | Rahul | Ownership, whose portfolio includes the lead, and the starting role for hierarchy checks |
+| `responsible_group_id` | Mumbai Sales | Which source team's grant can match |
 
-Before enabling hierarchy, preview its effect. Unlike the other two switches, it needs no individual grant rows.
+These names describe inputs. A product can map its own fields to them without altering the 11 framework tables. Resolve them from trusted storage, never from a caller's claim about who owns a record.
 
-### Possible configurations
+**Why the responsible team matters.** Rahul works in Mumbai and Delhi. If Finance should see only Mumbai work, looking up Rahul's memberships tells us too much. His Mumbai and Delhi leads would both qualify. Matching each lead's responsible team preserves the distinction.
 
-| Module | User portfolios | Role hierarchy | Group rules | Record invitations |
+For a product with only personal records, omit the responsible team and keep broad group sharing off. An individual record can still be sent to a group. If the module supports team assignment but a particular record has no team, no source-team rule matches it. Never fall back to every group its owner belongs to.
+
+## 3. Configure sharing
+
+A **sharing rule** is the module's configuration. A **grant** is a specific relationship that adds readers. These are separate because a module needs one configuration but may have hundreds of relationships.
+
+### Three switches
+
+| Switch | What it enables | Does turning it on immediately add readers? |
+|---|---|---|
+| `user_sharing_enabled` | One user's owned records can be shared with another user | No. A matching portfolio grant is required. |
+| `role_hierarchy_enabled` | A superior role can read subordinate roles' records | Yes, if eligible users already occupy those roles. |
+| `group_sharing_enabled` | Records assigned to one team can be shared with another | No. A matching team grant is required. |
+
+All default to false. An authorized administrator creates one policy row for each participating module. All switches off means the owner and explicitly invited readers can qualify. A missing policy is different. The sharing service cannot issue grants or authorize a shareable record until onboarding is complete. Modules outside this mechanism retain their own access rules.
+
+| Example module | User | Hierarchy | Group | Single-record invitations |
 |---|:---:|:---:|:---:|:---:|
 | Leads | On | On | On | Available |
 | Invoices | Off | On | On | Available |
-| Employees | Off | On | Off | Available |
 | Projects | On | Off | On | Available |
 | Personal tasks | Off | Off | Off | Available |
 
-These are examples, not defaults. **All off** means ownership plus explicit record invitations. There is no fourth switch for record invitations and no public visibility shortcut. The reader must always qualify through the profile.
-
-An unconfigured module is different from a configured module with all switches off. Until an administrator onboards it, the sharing subsystem adds no visibility and accepts no grants. Existing module authorization still applies. An error while checking access must deny the request.
-
-## 3. Understand ownership and groups
-
-### What the product must tell the framework
-
-| Fact | Meaning |
-|---|---|
-| Module and record ID | Which exact resource is being requested |
-| Current owner | Whose portfolio contains the record and whose roles are evaluated |
-| Responsible team | Which team's sharing rules apply to this record |
-| Creator, if available | Historical information only |
-
-An administrator may import a lead that Rahul owns. Creating it gives the administrator no continuing access through ownership.
-
-These are inputs the product can supply from its existing data. They do not require altering existing tables. If a product cannot identify the responsible team, leave broad group sharing off for that module. A record without a team matches no source-team grant. It can still be shared individually with a group.
-
-### One person on two teams
-
-Rahul belongs to Mumbai Sales and Delhi Sales. Lead 101 is Mumbai work. Lead 102 is Delhi work. Finance has a grant for Mumbai Sales.
-
-| How the source team is identified | Finance can see through this grant |
-|---|---|
-| Look up every team Rahul belongs to | Both 101 and 102 |
-| Match the team responsible for each lead | Only 101 |
-
-Use the second approach for separate portfolios. This distinction matters even when neither lead is confidential. Joining a new team should not reclassify all of Rahul's earlier work.
-
-If the product only knows the owner, it cannot infer which of the two leads belongs to Mumbai. For products that need this distinction and cannot supply it, an optional sixth table called `record_context` can map (module_id, record_id) to the missing ownership or team facts. That variant has 18 framework tables. Avoid duplicating facts the product already maintains.
-
-### Adding an entire role to a group
-
-The Product Launch team needs every Sales Executive plus Sneha and Neha. Store one link to the role and two direct memberships.
-
-| Table | Assignment |
-|---|---|
-| `group_roles` | Product Launch ← Sales Executive |
-| `user_groups` | Product Launch ← Sneha |
-| `user_groups` | Product Launch ← Neha |
-
-Combine direct members with current holders of the linked roles. Count a user once even if they qualify in several ways. Match the exact active role. Its parent and child roles do not join automatically.
-
-When a new Sales Executive joins, they immediately qualify for Product Launch. Removing their role removes only that membership path. Sneha stays if she has a direct assignment. Adding Neha directly never gives her the Sales Executive role.
-
-**The source team belongs to the record. Recipient membership belongs to the viewer.** Check that both groups are active. A user must be active to receive access.
-
-## 4. Follow each access path
-
-### Ownership
-
-The owner qualifies for their own record if the profile permits reading it. A change of owner moves the record to the new owner's portfolio. It does not automatically change the responsible team.
+The switches can operate together. A supervisor, a billing team and a colleague covering leave can each see different sets of leads at the same time.
 
 ### User to user
 
-An administrator grants Priya access to Rahul's Leads portfolio. She can read Rahul's current and future leads, including leads assigned to different teams. She does not receive records Rahul can merely read through another grant.
+A grant from Rahul to Priya in Leads includes Rahul's current and future owned leads until revoked. It spans all his teams. It excludes records Rahul can see only because someone shared them with him. If Priya's portfolio is shared with Dev, Dev does not inherit Rahul's records. Sharing is directional and does not chain.
 
-For temporary coverage, explicitly revoke the grant when leave ends. The proposed baseline has no automatic expiry. If the deadline must be enforced automatically, add an expiry field to the new grants table and evaluate it on every request.
+### Role to role
 
-### Role hierarchy
-
-The proposal gives a superior role visibility into records owned by users in strictly subordinate roles.
+Here “role to role” means upward visibility along the role tree. Read the diagram from a senior role down to its descendants.
 
 ```text
 Director
@@ -144,213 +138,329 @@ Director
     └── Accountant
 ```
 
-A Sales Manager qualifies for Sales Executives' records. A peer Executive and a Finance Manager do not qualify through that path. A Director qualifies in both branches. If users have several roles, any qualifying pair of active assigned roles is sufficient. Stop traversal at inactive roles.
+With hierarchy enabled, Sneha qualifies for the Sales Executives' leads. She cannot read another Sales Manager's leads through this path. The Director can qualify across both branches. Stop traversal at an inactive role. No grant row is needed for a parent and child.
 
-If Delhi and Mumbai managers hold the same role, they can see the same subordinate roles' records. For “only my own reports”, the relevant relationship is `users.reports_to_user_id`. That is a different business policy. The role tree alone cannot distinguish two people with the same job title.
+The technical question is whether the viewer's role is a **strict ancestor** of the owner's role. Start at the owner's parent and walk upward. A role is never its own ancestor.
+
+Two city managers holding Sales Manager both qualify for all Sales Executives. For “my direct reports only”, use the individual reporting relationship in `users.reports_to_user_id` under a separate policy. A role tree cannot distinguish managers who share a role. Arbitrary links between unrelated roles are outside this interpretation of role sharing.
 
 ### Group to group
 
-An administrator grants Mumbai Sales → Finance for Leads. The record must be assigned to Mumbai Sales and the reader must currently belong to Finance. The reverse direction requires its own grant. To share work among teammates, add Mumbai Sales → Mumbai Sales explicitly.
+Mumbai Sales → Finance for Leads means the record is assigned to active Mumbai Sales and the viewer belongs to active Finance. The source is a property of the **record**. The recipient group is a property of the **reader**.
 
-For cross-branch access, the Accounting group can include the Accountant role. Grant Sales → Accounting for invoices assigned to Sales. This does not imply every invoice owned by a Sales Executive belongs to Sales.
+It does not grant the reverse direction. Members of Mumbai Sales do not automatically see each other's work. Use Mumbai Sales → Mumbai Sales if the whole team should see every lead assigned to that team.
 
 ### One record to a user or group
 
-**Proposed owner rule:** An active current owner who can read the record may invite eligible users or groups to read that record. The backend checks ownership and recipient eligibility. An ordinary reader or editor cannot issue invitations. Administrators manage broad grants and may revoke invitations. This rule adds no `share` action to the permissions table.
+A grant for Lead 105 names a user or a group. It never covers Lead 106 or Invoice 105. It works even with all switches off because matching one specific record is independent of the broad relationships.
 
-The owner opens Lead 105, selects the legal reviewer, and confirms the audience. Create one grant per recipient. A group invitation includes future members automatically. For a fixed audience, invite named people.
+A group invitation follows membership changes. To share with a fixed list of people, invite those people individually. A record grant can add a reader. It cannot exclude a reader who already qualifies through another path.
 
-A group invitation to 105 still works when broad group sharing is off. The source is **one specific record**. It never includes 106, even if the same person owns both.
+## 4. Who can read each lead?
 
-## 5. See who can read each lead
+The following example runs through the rest of the guide. All three switches are enabled for Leads. All six people have effective read permission. No other grants apply.
 
-All three switches are on. Everyone below has profile permission to read Leads. Rahul and Amit are Sales Executives. Sneha is their Sales Manager. The other readers are outside that hierarchy.
-
-| Lead | Owner | Responsible team |
+| Lead | Current owner | Responsible team |
 |---|---|---|
 | 105 | Rahul | Mumbai Sales |
 | 106 | Rahul | Delhi Sales |
 | 107 | Amit | Mumbai Sales |
 
-The administrator grants Rahul → Priya and Mumbai Sales → Finance. Neha belongs to Finance. Rahul also invites Neha and Dev directly to Lead 105.
+Rahul and Amit are Sales Executives. Sneha is a Sales Manager. Priya, Neha and Dev hold roles outside the Sales branch. Neha belongs to Finance through its link to Accountant. Priya and Dev have no Finance membership.
 
-| Reader | 105 | 106 | 107 | Why |
+An administrator grants Rahul's portfolio to Priya and Mumbai Sales records to Finance. Rahul individually invites Neha and Dev to Lead 105.
+
+| Reader | 105 | 106 | 107 | Explanation |
 |---|:---:|:---:|:---:|---|
 | Rahul | Yes | Yes | — | Owns 105 and 106 |
-| Amit | — | — | Yes | Owns 107 |
-| Sneha | Yes | Yes | Yes | Superior role |
-| Priya | Yes | Yes | — | Rahul's portfolio |
-| Neha | Yes | — | Yes | Finance grant, plus a direct invitation to 105 |
-| Dev | Yes | — | — | One record invitation |
+| Amit | — | — | Yes | Owns 107. Peer status adds nothing. |
+| Sneha | Yes | Yes | Yes | Her role is above both owners' roles. |
+| Priya | Yes | Yes | — | Rahul's portfolio includes both cities. |
+| Neha | Yes | — | Yes | Both Mumbai records, plus a direct invitation to 105. |
+| Dev | Yes | — | — | Only the invitation to 105. |
 
-Read the changes below independently, starting from this table each time.
+**Why does Neha see 105 twice in the explanation but once in search results?** Two paths can prove the same yes/no decision. The list starts from the lead and checks whether any path exists. It should never produce a copy of the lead for each grant.
 
-- **Remove Neha's invitation.** She still sees 105 through Finance.
-- **Turn off group sharing.** Neha loses 107 and keeps 105 through her invitation. Sneha and Priya are unaffected.
-- **Turn off hierarchy.** Sneha loses all three through that path. The other grants continue.
-- **Deny Priya read permission.** She sees no leads, despite the portfolio grant.
-- **Turn off all three switches.** Rahul and Amit retain their own leads. Neha and Dev retain their invitations to 105.
+## 5. The five sharing tables
 
-## 6. Plan the five new tables
+The [new migrations](./backend/new_migrations/) define these tables in dependency order. Roll them back in reverse order.
 
-Keep all 12 current tables, their constraints, and the existing permission actions unchanged. The filenames below describe future migrations. The first three links point to older structures that can be reused.
-
-| Planned migration | Purpose | Main constraints |
+| Order | Table | What one row means |
 |---|---|---|
-| [13_groups.js](./backend/migrations/10_groups.js) | Named audiences | Primary key id, unique code, name, description, active flag, audit fields and version |
-| [14_user_groups.js](./backend/migrations/11_user_groups.js) | Direct membership | Primary key (user_id, group_id), reverse index (group_id, user_id) |
-| [15_group_roles.js](./backend/migrations/12_group_roles.js) | Include everyone holding a selected role | Primary key (group_id, role_id), reverse index (role_id, group_id) |
-| 16_sharing_rules.js | One configuration per participating module | Primary key module_id, three required switches |
-| 17_sharing_grants.js | All portfolio grants, team grants and record invitations | One source and one recipient per row |
+| 12 | [groups](./backend/new_migrations/12_groups.js) | One named team |
+| 13 | [user_groups](./backend/new_migrations/13_user_groups.js) | One direct member of a team |
+| 14 | [group_roles](./backend/new_migrations/14_group_roles.js) | Include all users holding one selected role |
+| 15 | [sharing_rules](./backend/new_migrations/15_sharing_rules.js) | One module's configuration |
+| 16 | [sharing_grants](./backend/new_migrations/16_sharing_grants.js) | One relationship or one invitation |
 
-Use foreign keys for users, groups, roles and modules. Membership links retain assigned_at and assigned_by. If the optional primary group in the FRD is needed, allow at most one primary direct membership per user. Use it as a suggested selection only.
+`group_roles` makes a role's members part of a group. It does not assign a role to a user. The last two tables are separate because each module has one configuration but can have many grants.
 
-### Table 16 · sharing_rules
+### Groups and memberships
 
-| Column | Definition |
+Use the same bigint identifiers as the referenced tables. A primary key prevents duplicate identities. A foreign key requires the referenced row to exist.
+
+| Table | Required fields | Constraints and additional fields |
+|---|---|---|
+| `groups` | id, code, name, is_active, version, created_at | Primary key id, unique code. Default active and version 1. Optional description, created_by, updated_at, updated_by. |
+| `user_groups` | user_id, group_id, assigned_at | Primary key (user_id, group_id). Reverse index (group_id, user_id). Optional assigned_by. |
+| `group_roles` | group_id, role_id, assigned_at | Primary key (group_id, role_id). Reverse index (role_id, group_id). Optional assigned_by. |
+
+Reference users, groups and roles through foreign keys. Preserve the assignment timestamp and actor. Deleting an actor can clear the actor reference without deleting the membership. Group and role links may be removed when their subject is deleted. Prefer deactivation and explicit review for groups that still manage records or grants. A missing group must never turn a scoped grant into a wider one.
+
+### Sharing rules
+
+| Column | Proposed definition |
 |---|---|
 | `module_id` | Primary key and foreign key to modules.id |
-| `user_sharing_enabled` | Boolean, required, default false |
-| `role_hierarchy_enabled` | Boolean, required, default false |
-| `group_sharing_enabled` | Boolean, required, default false |
-| `created_at`, `created_by` | Creation time and user reference |
-| `updated_at`, `updated_by` | Last change time and user reference |
-| `version` | Required integer starting at 1 for concurrent edits |
+| `user_sharing_enabled` | Required boolean, default false |
+| `role_hierarchy_enabled` | Required boolean, default false |
+| `group_sharing_enabled` | Required boolean, default false |
+| `created_at`, `created_by` | Creation timestamp and actor |
+| `updated_at`, `updated_by` | Last change timestamp and actor |
+| `version` | Required integer, initially 1, for concurrent edits |
 
-The primary key permits at most one row per module. Create that row when onboarding each participating module. A policy with all three switches off is valid. There is no exclusive mode column and no requirement that only one switch be true.
+The primary key prevents two policies for one module. It does not create missing policies. Create the policy explicitly when onboarding the module. Keep the policy row while the module participates. Disable switches through a controlled update.
 
-### Table 17 · sharing_grants
+### Sharing grants
 
-Each grant has an id, a required module_id referencing sharing_rules.module_id, its source and recipient below, and created_at and created_by. Keep only current grants here. Record changes and revocations in the audit trail. A dash means SQL NULL.
+Use a primary key `id`, required `module_id` referencing `sharing_rules.module_id`, five nullable columns below, and creation timestamp and actor. Store current grants only. Preserve changes in the audit trail. The table shows names for readability. Store the actual IDs. A dash means SQL NULL.
 
-| Grant | source_user_id | source_group_id | record_id | target_user_id | target_group_id |
+| Module | source_user_id | source_group_id | record_id | target_user_id | target_group_id |
 |---|---|---|---|---|---|
-| User portfolio | Rahul | — | — | Priya | — |
-| Team portfolio | — | Mumbai Sales | — | — | Finance |
-| Record to person | — | — | 105 | Dev | — |
-| Record to group | — | — | 106 | — | Legal |
+| Leads | Rahul | — | — | Priya | — |
+| Leads | — | Mumbai Sales | — | — | Finance |
+| Leads | — | — | 105 | Neha | — |
+| Leads | — | — | 105 | Dev | — |
 
-**All four rows can coexist for Leads** when the user and group switches are on. Hierarchy uses existing role relationships and needs no grant row.
+These four rows produce the [worked example](#4-who-can-read-each-lead). The fourth supported combination, a record to a group, would put 105 in record_id and Legal in target_group_id. A grant to three individual readers uses three rows so each can be revoked independently.
 
-Use database checks to allow exactly these four shapes. Use a separate partial unique index for each shape over its module, source and recipient. This prevents duplicate live grants while allowing one source to have several recipients. Index incoming lookups by target and module. A unique constraint on module_id alone belongs only on the policy table.
+Use foreign keys for all user and group references. Avoid clearing a grant's source or recipient on deletion. Remove the grant with an audit event or block the deletion pending cleanup.
 
-### Enforcing switch consistency in PostgreSQL
+### What PostgreSQL should reject
 
-An ordinary shape check cannot inspect the policy in another row. One way to make PostgreSQL reject disabled broad grants is to use two independent composite foreign keys. All of these constraints live on the new tables.
+The migration enforces one source and one target. It permits matching broad types or an individual record.
 
-1. In sharing_rules, add unique keys on (module_id, user_sharing_enabled) and (module_id, group_sharing_enabled) for the two references.
-2. In sharing_grants, derive two stored generated booleans. Set `requires_user` to TRUE only for a user portfolio row and NULL otherwise. Set `requires_group` to TRUE only for a team portfolio row and NULL otherwise.
-3. Reference (module_id, requires_user) against (module_id, user_sharing_enabled). Do the equivalent for requires_group. Use the default MATCH SIMPLE and block incompatible policy updates.
-4. Keep the ordinary required module_id foreign key to sharing_rules. Record invitations have both generated fields NULL, so they skip the two switch checks but still require a configured module.
+```sql
+CHECK (num_nonnulls(source_user_id, source_group_id, record_id) = 1),
+CHECK (num_nonnulls(target_user_id, target_group_id) = 1),
+CHECK (
+    record_id IS NOT NULL
+    OR (source_user_id IS NOT NULL AND target_user_id IS NOT NULL AND source_user_id <> target_user_id)
+    OR (source_group_id IS NOT NULL AND target_group_id IS NOT NULL)
+)
+```
 
-This is an optional enforcement technique. The behavior is required regardless of the implementation. The backend also checks the current switches on every read. See [PostgreSQL foreign key matching](https://www.postgresql.org/docs/current/sql-createtable.html) for why NULL skips a composite check.
+Reject redundant user-to-self grants. Keep same-group grants possible for team visibility. Use four [partial unique indexes](https://www.postgresql.org/docs/current/indexes-partial.html), one for each valid combination.
 
-### One grants table across products
+| Unique columns | Include rows where |
+|---|---|
+| module_id, target_user_id, source_user_id | source_user_id is present |
+| module_id, target_group_id, source_group_id | source_group_id is present |
+| module_id, target_user_id, record_id | record_id and target_user_id are present |
+| module_id, target_group_id, record_id | record_id and target_group_id are present |
 
-Lead 105 and Invoice 105 are distinct because module_id is part of the lookup. A single record_id cannot have a conventional foreign key to several unrelated product tables. Use a trusted product mapping to validate record existence and identity, clean up grants on deletion, and prevent old grants from applying to reused IDs. Agree on a stable ID representation before implementation.
+### What happens with a million documents?
 
-## 7. Enforce access in the backend
+- One team grant can cover a million documents assigned to that team. The database stores one relationship. The document table supplies the team on each row.
+- A million documents individually shared with one user require a million grants. Sharing each separately with ten users requires ten million. A group invitation can reduce that to one per document if the audience is genuinely the same, including future members.
+- The unique indexes start with module and recipient so a list can seek to that reader's grants. A separate partial index on (module_id, record_id) supports finding or revoking all invitations for one document. See [PostgreSQL multicolumn indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html).
+- Keep only current grants here. Audit revoked grants separately. Use cursor pagination and index the product's owner and team columns with the sort key. For sparse access, compare a query starting from matching grants with one starting from documents. A broad OR filter over millions of documents can still be expensive.
+- Measure point reads, first and later pages, and revocation with realistic audience sizes using `EXPLAIN (ANALYZE, BUFFERS)` on representative read queries. Indexes cannot make returning a million results cheap.
 
-The central authorization service evaluates policy. Each product supplies the record facts and enforces the returned scope. Apply the same decision to individual records and lists.
+### Switch consistency
 
-1. Resolve the organization and application. Validate the current user, module and record context. Deny on errors.
-2. Resolve active roles and profiles. Apply the [project's deny-over-allow rule](./README.md). Require read permission before evaluating record visibility. Preserve field restrictions.
-3. Resolve any group memberships needed for a broad grant or a record invitation. Invitations to groups still require membership checks with all switches off.
-4. Evaluate the enabled paths below. One matching path is sufficient after the mandatory checks.
-5. Filter results before search counts, sorting and pagination. Enforce the same scope on direct links and attachments. Export also requires export permission.
+A valid row shape can still conflict with a disabled switch. The migrations use two composite foreign keys to reject incompatible grants even if an application misses a check.
+
+1. Give sharing_rules unique keys on (module_id, user_sharing_enabled) and (module_id, group_sharing_enabled).
+2. In sharing_grants, derive a stored boolean `requires_user` that is true when source_user_id is present and NULL otherwise. Define `requires_group` analogously for source_group_id.
+3. Reference (module_id, requires_user) against the corresponding user switch key and repeat for groups. Use ordinary non-cascading updates.
+4. Retain the separate required module_id foreign key. Record invitations have NULL for both generated values. Under [PostgreSQL MATCH SIMPLE](https://www.postgresql.org/docs/current/sql-createtable.html) they skip the two switch checks but must still reference a configured policy.
+
+A switch cannot be disabled while matching broad grants exist. Remove them in the same transaction before updating the switch. Record invitations survive. Hierarchy uses the role tree directly.
+
+### How one table handles many modules
+
+The schema identifies a record by (module_id, record_id) and uses bigint record IDs. Lead 105 and Invoice 105 are distinct.
+
+A single ordinary foreign key cannot point to a different business table for each module. Resolve the product resource through a trusted module mapping. Validate existence and ownership on writes, remove invitations on deletion and prevent identifier reuse from reviving old grants. A generic record ID alone cannot enforce that relationship.
+
+## 6. How a grant is created
+
+### Administrative setup
+
+1. Register the participating business module in the authorization service and create its policy with all switches off. Supply its authoritative record mapping.
+2. Create groups and direct or role-based memberships. Preview the effective members. An entire role may include people outside one branch.
+3. Give the correct profiles read access. Verify explicit denials before diagnosing sharing.
+4. Enable the necessary switches. Preview the hierarchy audience before enabling it.
+5. Create broad grants. A user or team grant covers existing and future matching records until revoked. The baseline has no expiry. Arrange explicit revocation for temporary coverage.
+
+Only an administrator authorized to manage the relevant configuration may change policies, memberships or broad grants. Use a trusted backend authorization decision. A job title, membership in a group named Admin, or permission to update a lead is insufficient. Deny the operation if administrative authority cannot be established.
+
+### Rahul invites Neha to Lead 105
+
+The proposed owner policy allows an active current owner with effective read access to invite an eligible person or group to one record. There is no new `share` entry in permissions. Recipients cannot reshare a record they merely received.
+
+1. Rahul opens **Manage access** on Lead 105. He sees the existing audience and chooses Neha.
+2. The client submits the module, record and recipient identifiers. The backend obtains Rahul's identity from the authenticated session.
+3. Resolve the configured policy and read the current lead from trusted storage. Verify the deployment context, active status, effective read permission and current ownership. Validate the recipient in the same context. Reject a direct invitation to an ineligible user. For a group, check that the group is active and enforce each member's permissions when they read.
+4. Recheck ownership within the write transaction. Where the record and grants share a database, coordinate the record lock with transfers and deletion. Use a consistent lock order. A stale dialog must not let a former owner recreate grants.
+5. Insert the record-to-user row with Rahul as creator and record the audit event. A repeated invitation can report that the grant already exists. It must not create duplicates.
+6. On Neha's next request, resolve access again. The invitation supplies one path. It cannot override a subsequent profile denial.
+
+With separate product and authorization databases, one local transaction cannot protect both. Agree on version checks, revocation and failure handling before connecting such a product. The study example assumes one transaction boundary.
+
+## 7. How the backend decides
+
+The framework supplies one authorization decision for all products. The product maps its records into that decision and enforces the returned scope on the server. Apply the same rules whether a request comes from the UI, an API client or a background operation.
+
+### Read a single record
+
+1. Resolve the trusted organization and application context. Check the viewer's active status, role, module and policy. Fail closed on missing required context or evaluation errors.
+2. Resolve the active profiles attached to that role. For the active module's read permission, require at least one allow and no explicit deny. Preserve any stricter field or tenant restrictions.
+3. Resolve active group memberships and, when enabled, descendant roles. Even with broad group sharing off, group invitations still need membership resolution.
+4. Apply the record scope below. Return a permitted record only if at least one path matches.
+5. Apply field restrictions before returning data. For an unauthorized ID, follow the product's consistent denial or missing-record behavior without revealing protected content.
 
 ```text
-Can read =
-    valid context and active identity
-    AND effective profile allows reading this module
+can_read =
+    valid_context_and_identity
+    AND profile_allows_read
+    AND mandatory_boundaries_pass
     AND (
-        viewer owns this record
-        OR (user switch is on AND viewer has a grant for this owner's portfolio)
-        OR (hierarchy switch is on AND viewer holds a superior role)
-        OR (group switch is on AND record team shared with viewer's group)
-        OR record invitation names viewer or one of their groups
+        viewer_is_owner
+        OR (user_switch AND matching_owner_to_viewer_grant)
+        OR (hierarchy_switch AND owner_role_is_below_viewer_role)
+        OR (group_switch AND matching_team_to_group_grant)
+        OR matching_record_to_viewer_invitation
+        OR matching_record_to_group_invitation
     )
 ```
 
-The owner in the portfolio branch identifies whose records the administrator shared. Each branch returns only a visibility decision. None grants write, delete, export or invitation authority. Those operations need their own applicable policy.
+### Trace Neha's request
 
-For a list, calculate matching owner IDs, descendant roles and effective group IDs once per query where practical. Use indexed membership checks to avoid duplicate rows from overlapping paths. Measure real query plans before introducing caching.
+Neha requests Lead 105. Her Accountant role has an active profile that allows Leads.read. Her effective groups include Finance. The stored record says Rahul owns 105 for Mumbai Sales.
 
-### Role tree integrity and cost
+| Check | Result |
+|---|---|
+| Is Neha the owner? | No |
+| Does she have Rahul's portfolio? | No. Priya does. |
+| Is Accountant above Sales Executive? | No |
+| Does Mumbai Sales share with Finance? | Yes |
+| Was Neha individually invited to 105? | Yes |
 
-The [current roles table](./backend/new_migrations/02_roles.js) blocks self-parenting but allows longer cycles. Under the constraint that existing tables cannot change, serialize hierarchy edits through the service and validate the resulting graph, including inactive roles. Reject loops, multiple roots in a strict tree, and deletion of roles with assigned users.
+The result is **allow**, with two reasons. Run the same decision for 106 and neither reason matches. For 107 the team rule alone matches. Neha's list contains **105 and 107**, each once.
 
-Direct database writes can bypass service checks. Detect repeated IDs during authorization and deny on invalid hierarchy data. The structural write check runs on hierarchy edits. Hierarchy-based reading is a separate cost incurred when enabled. See [PostgreSQL recursive queries](https://www.postgresql.org/docs/current/queries-with.html).
+### Execute a list query
 
-## 8. Explain and revoke access
+The example assumes the mandatory context and profile checks passed and a product supplies the leads table. Bind a bounded page size and the last seen ID. Omit the cursor condition for the first page.
 
-### Explain every path
+Bind the viewer ID and the module ID on the server. Resolve the viewer's active role ID and strict descendant role IDs from the same authorization context. Supply an empty bigint array when hierarchy is off. Do not accept those IDs from the caller. Read the policy and membership facts consistently with the permission decision.
 
-An administrator investigating Neha's access to Lead 105 should be able to see a result like this.
+```sql
+WITH viewer_groups AS (
+    SELECT g.id
+    FROM groups g
+    JOIN user_groups ug ON ug.group_id = g.id
+    WHERE g.is_active AND ug.user_id = :viewer_id
 
-```text
-Neha · Lead 105 · Read allowed
-Profile       Read allowed
-Ownership     No
-Portfolio     No
-Hierarchy     No
-Group         Mumbai Sales → Finance (Neha belongs to Finance)
-Invitation    Lead 105 → Neha
+    UNION
+
+    SELECT g.id
+    FROM groups g
+    JOIN group_roles gr ON gr.group_id = g.id
+    WHERE g.is_active AND gr.role_id = :viewer_role_id
+)
+SELECT l.id
+FROM leads l
+JOIN sharing_rules p ON p.module_id = :leads_module_id
+WHERE l.id > :after_id AND (
+    l.owner_id = :viewer_id
+    OR (p.user_sharing_enabled AND EXISTS (
+        SELECT 1 FROM sharing_grants s
+        WHERE s.module_id = p.module_id AND s.target_user_id = :viewer_id
+          AND s.source_user_id = l.owner_id
+    ))
+    OR (p.role_hierarchy_enabled AND EXISTS (
+        SELECT 1 FROM users owner_user
+        WHERE owner_user.id = l.owner_id
+          AND owner_user.role_id = ANY(CAST(:descendant_role_ids AS bigint[]))
+    ))
+    OR (p.group_sharing_enabled AND EXISTS (
+        SELECT 1 FROM sharing_grants s
+        JOIN groups source_team ON source_team.id = s.source_group_id
+        WHERE s.module_id = p.module_id AND source_team.is_active
+          AND s.target_group_id IN (SELECT id FROM viewer_groups)
+          AND s.source_group_id = l.responsible_group_id
+    ))
+    OR EXISTS (
+        SELECT 1 FROM sharing_grants s
+        WHERE s.module_id = p.module_id AND s.record_id = l.id
+          AND (s.target_user_id = :viewer_id
+               OR s.target_group_id IN (SELECT id FROM viewer_groups))
+    )
+)
+ORDER BY l.id LIMIT :page_size
 ```
 
-Removing the invitation leaves the Finance grant. To remove both paths, the administrator must address the group access too. Show the impact before changing a group rule that also affects other readers. Compute the explanation from the same policy used for enforcement. Restrict detailed explanations to authorized administrators. No additional table is needed.
+The query uses `UNION` to merge direct and role-derived memberships. `EXISTS` checks whether each lead has a matching path without multiplying result rows. The last branch deliberately sits outside the group and user switches. For one lead, add an ID condition with AND **outside** the parenthesized scope. The same applies to mandatory business filters. Keep the module binding fixed to the Leads resource.
 
-### What changes when an administrator turns a switch off?
+For a production list, apply the authorized scope inside the query that selects permitted columns. Counts, search suggestions, related attachments and exports must not bypass it. A user with export permission still needs read access to each exported record. This follows [OWASP guidance on checking permissions on every request](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
 
-| Change | Recommended behavior |
+### Where recursion is needed
+
+The [current role constraint](./backend/new_migrations/02_roles.js) rejects self-parenting. It cannot catch A → B → C → A. The role tree also permits several roots unless the service enforces a single root. Serialize structural changes and validate the resulting graph, including inactive roles. Direct database writes can bypass service validation.
+
+For a list, start at the viewer's role, follow children using the indexed parent_role_id, skip inactive branches, and exclude the starting role. Resolve descendants once for the query. Use [cycle detection](https://www.postgresql.org/docs/current/queries-with.html) and reject a decision based on a corrupt traversal. The hierarchy walk is unnecessary when the switch is off. Group membership requires exact role equality and never needs recursion.
+
+## 8. What changes after access is granted?
+
+### Explain before revoking
+
+An authorized administrator should be able to inspect **every matching path**. In Neha's case, removing the direct invitation alone does not remove Finance access. Disabling a team rule affects many colleagues, so show its full audience before changing it. Use the same decision logic for enforcement and explanations. Hide sensitive membership details from unauthorized viewers.
+
+### Proposed lifecycle
+
+| Change | Expected effect |
 |---|---|
-| Disable user sharing | End that module's user portfolio grants. Keep team grants and record invitations. |
-| Disable group sharing | End that module's team portfolio grants. Keep groups, memberships and invitations, including invitations to groups. |
-| Disable hierarchy | Stop the hierarchy path. Keep the role tree intact. Re-enabling uses the current tree. |
-| Re-enable user or group sharing | Require new broad grants. Previously revoked grants stay revoked. |
-| Remove a direct group membership | Check for membership through a linked role before declaring access removed. |
+| Remove a direct invitation | Only that path ends. The record may still be visible through a group, hierarchy or ownership. |
+| Disable user sharing | Revoke that module's portfolio grants. Record invitations and other paths survive. |
+| Disable group sharing | Revoke broad team grants. Keep memberships and individual record invitations to users or groups. |
+| Disable hierarchy | Stop inherited visibility. Keep the underlying role tree. Re-enabling evaluates the current tree. |
+| Re-enable user or group sharing | Previously revoked grants stay revoked. Add new grants deliberately. |
+| Deactivate a group | Exclude it as both source and recipient. If grants are retained, reactivation can restore access. Review affected grants first. |
+| Change a user's role | Recompute permissions, hierarchy and role-derived memberships. Direct groups survive. The person's own records may become visible to different superiors. |
+| Transfer ownership or change a record's team | Preview the new audience, recompute broad paths and revoke record invitations by default. Let the current owner reissue them. |
+| Disable a user | Deny that user's requests immediately. Review and reassign their work separately. Their existing records and grants to others do not disappear automatically. |
+| Delete a record | Remove its invitations before its ID can be reused. |
 
-Ending broad grants on disable is a proposed product decision. Preview affected grants and obtain the administrator's explicit confirmation. In one transaction, lock the policy row, verify its version, audit and remove affected broad grants, then update the switches. Roll back on failure. Use the same policy lock for grant creation so concurrent edits cannot leave contradictory state.
+Revoking broad grants on switch-off and invitations on transfer are proposed defaults. They prevent old grants from silently returning. A switch edit alone preserves single-record invitations.
 
-### Record and identity changes
+Administrators should preview the change. In one transaction, [lock the policy row](https://www.postgresql.org/docs/current/explicit-locking.html) with FOR UPDATE, verify its version, audit and remove affected broad grants, update the switches and increment the version. Roll back on failure. Grant writers can use FOR SHARE on the policy before checking switches, allowing simultaneous grants without serializing all writers on an exclusive policy lock.
 
-- **Owner or responsible team changes.** Preview the new audience. Re-evaluate portfolio, team and hierarchy paths. Revoke record invitations on transfer by default and let the new owner review them.
-- **An invitation dialog becomes stale.** Recheck current ownership, eligibility and record existence when saving. Where possible, serialize the grant with a transfer or deletion in the same transaction.
-- **A user leaves or a role changes.** Recalculate access immediately. Removing team membership alone cannot remove ownership. Reassign outstanding work during offboarding.
-- **A record is deleted.** Remove its invitations. Avoid caching decisions until invalidation covers all relevant changes.
+Log the actor, role, module, resource, prior and new values, time and outcome. The [audit table](./backend/new_migrations/10_audit_logs.js) defines storage. Its existence alone does not enforce append-only behavior. Recalculate after changes. Defer caching until revocation also invalidates cached permissions, memberships, hierarchy and grants.
 
 ## 9. Check the design before implementation
 
-These are proposed acceptance cases for the eventual implementation.
+Use the three leads from [section 4](#4-who-can-read-each-lead). Start each scenario from the original data. These are expected outcomes for future implementation.
 
-| Scenario | Expected result |
+| Change or request | Expected outcome |
 |---|---|
-| Insert a second policy for Leads | Rejected by the policy primary key |
-| Create a grant before onboarding a module | Rejected |
-| Enable user and group sharing together | Both grant types work for that module |
-| Add a portfolio grant while its switch is off | Rejected |
-| Invite a group to Lead 105 with all switches off | Eligible members can read 105, with no access to 106 through that grant |
-| Remove an invitation while a hierarchy path also qualifies | The hierarchy path remains visible in the explanation |
-| Remove direct membership while a linked role still qualifies | The user remains a member |
-| Add Rahul to another team | Existing leads keep their responsible team |
-| Deny read through a profile | Every visibility path fails |
-| A non-owner with update permission tries to invite a reader | Denied unless independently authorized as an administrator |
-| A switch is disabled while another administrator creates a related grant | No disabled broad grant can remain committed |
-| Retrieve an inaccessible record by ID, search, export or attachment link | No record or protected content is returned |
+| Turn all three switches off | Rahul and Amit retain their own leads. Neha and Dev retain 105. Priya and Sneha lose their broad paths. |
+| Turn group sharing off and invite Finance to 106 | Neha can read 105 and 106 through invitations. She loses 107. |
+| Deny Leads.read in one of Neha's active profiles | No leads are visible to her, even if another profile allows reading. |
+| Remove Neha's invitation to 105 | She still sees 105 and 107 through Finance. |
+| Remove both Neha's invitation and Finance membership | She loses 105 and 107 if no other membership path remains. |
+| Give Neha a direct Finance link, then remove it | Her Accountant role still qualifies her for Finance. |
+| Add Rahul to a third group | His Mumbai and Delhi records retain their assigned teams. |
+| Query Invoice 105 using the Leads invitation | Deny. The module does not match. |
+| Attempt to invite a reader after the record was transferred | Recheck the owner and reject the stale request. |
+| Concurrent grant creation and switch-off | No disabled broad grant remains committed. |
+| Insert a second policy for Leads or repeat a live grant | Reject the duplicate. Other valid grants for Leads remain possible. |
+| Try to read an inaccessible lead by ID, search, count or attachment URL | No protected record, content or count leaks. |
 
-### Decisions worth settling early
+### When this design needs a stronger boundary
 
-- **Are teams routing work or enforcing isolation?** A portfolio or hierarchy path can cross team lines. If teams are hard boundaries, enforce them before combining visibility paths.
-- **Can an individual record override broad access?** Grants only add readers. If some records must exclude managers or other normally eligible readers, define a restricted-record policy before enabling broad access to that data.
-- **Should group invitations include future members?** This plan says yes. Invite named people for fixed audiences.
-- **Can products supply ownership and team context?** Confirm that before committing to the 17-table count.
+The proposed scope combines positive paths. If a manager must never see another city's data, check that restriction **before** combining the paths. A source-team match alone cannot limit a portfolio grant or a role hierarchy.
 
-## 10. Compare the proposal with the original requirements
+If a confidential lead must exclude a normally eligible manager, adding an invitation cannot achieve that. Define a mandatory restriction outside the additive sharing checks. Leaving the team empty removes only the source-team path. Do not label such a record “owner only” while other paths still apply.
 
-[RBAC.docx](./RBAC.docx) sections 7–11 describe hierarchical roles, profile permissions, multiple group memberships, four kinds of sharing, and an access decision with scope. The document says sharing grants visibility only. It leaves the interaction between sharing mechanisms open.
-
-**This proposal revises the earlier single-mode design.** Independent switches, upward hierarchy visibility, owner-issued invitations, and revocation on transfer are recommendations for the study project. They are not requirements stated in the original document.
-
-The **17-table design assumes one organization and one application** with unique module IDs and reliable record context. The company FRD requires organization isolation, application-aware permissions and field-level controls. A module ID by itself cannot isolate tenants. Resolve those boundaries before using this model in a shared deployment.
-
-Other FRD requirements include immutable usernames, mandatory role assignment, soft deletion, strict role-tree validation, append-only auditing and encrypted SMTP credentials. The five proposed tables cover sharing and groups only.
